@@ -1,0 +1,204 @@
+#nullable disable
+using System;
+using System.Data;
+using System.Drawing;
+using System.Windows.Forms;
+using Npgsql;
+
+namespace ShoeStoreApp
+{
+    public partial class Form1 : Form
+    {
+        string connString = "Host=localhost;Port=5432;Database=shoe_store;Username=postgres;Password=postgres;";
+        
+        private DataGridView dataGridViewProducts;
+        private TextBox txtSearch;
+        private ComboBox cmbCategories;
+
+        public Form1()
+        {
+            this.Text = "Система оформления заказа обуви";
+            this.ClientSize = new Size(850, 550);
+            this.StartPosition = FormStartPosition.CenterScreen;
+            Theme.ApplyForm(this);
+
+            // 1. Крупный заголовок
+            Label lblTitle = new Label 
+            { 
+                Text = "КАТАЛОГ ОБУВИ", 
+                Location = new Point(15, 15), 
+                AutoSize = true, 
+                Font = new Font("Segoe UI", 18f, FontStyle.Bold),
+                ForeColor = Theme.Accent
+            };
+            this.Controls.Add(lblTitle);
+
+            // 2. ФИО пользователя
+            Label lblUser = new Label 
+            { 
+                Text = "Пользователь: " + LoginForm.CurrentUserName, 
+                Location = new Point(550, 25), 
+                AutoSize = true,
+                ForeColor = Color.Gray,
+                Font = new Font("Segoe UI", 9f, FontStyle.Regular)
+            };
+            this.Controls.Add(lblUser);
+
+            // 3. Поиск и фильтр
+            Label lblSearch = new Label { Text = "Поиск:", Location = new Point(15, 70), AutoSize = true, Font = new Font("Segoe UI", 10f) };
+            txtSearch = new TextBox { Location = new Point(70, 68), Size = new Size(200, 27), BorderStyle = BorderStyle.FixedSingle, Font = new Font("Segoe UI", 10f) };
+            txtSearch.TextChanged += (s, e) => LoadProducts();
+
+            Label lblCategory = new Label { Text = "Категория:", Location = new Point(290, 70), AutoSize = true, Font = new Font("Segoe UI", 10f) };
+            cmbCategories = new ComboBox { Location = new Point(375, 68), Size = new Size(150, 27), DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 10f) };
+            cmbCategories.SelectedIndexChanged += (s, e) => { if (cmbCategories.SelectedIndex > -1) LoadProducts(); };
+
+            // 4. Кнопки
+            Button btnCart = new Button { Text = "КОРЗИНА", Location = new Point(710, 60), Size = new Size(110, 35) };
+            Theme.ApplyButton(btnCart);
+            btnCart.Click += (s, e) => { new CartForm().ShowDialog(); };
+
+            Button btnAdmin = new Button 
+            { 
+                Text = "ПАНЕЛЬ УПРАВЛЕНИЯ", 
+                Location = new Point(650, 480), 
+                Size = new Size(170, 40),
+                Visible = (LoginForm.CurrentUserRole == 3 || LoginForm.CurrentUserRole == 4)
+            };
+            Theme.ApplyButton(btnAdmin);
+            btnAdmin.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            btnAdmin.Click += (s, e) => { new OrdersForm().ShowDialog(); };
+
+            // 5. Таблица (без картинок, чтобы не зависало)
+            dataGridViewProducts = new DataGridView
+            {
+                Location = new Point(15, 110), 
+                Size = new Size(815, 350),
+                Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
+                AllowUserToAddRows = false, 
+                ReadOnly = true,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill
+            };
+            Theme.ApplyDataGridView(dataGridViewProducts);
+            dataGridViewProducts.CellFormatting += DataGridViewProducts_CellFormatting;
+            dataGridViewProducts.CellDoubleClick += DataGridViewProducts_CellDoubleClick;
+
+            this.Controls.Add(lblSearch);
+            this.Controls.Add(txtSearch);
+            this.Controls.Add(lblCategory);
+            this.Controls.Add(cmbCategories);
+            this.Controls.Add(dataGridViewProducts);
+            this.Controls.Add(btnCart);
+            this.Controls.Add(btnAdmin);
+
+            this.Load += Form1_Load;
+        }
+
+        private void Form1_Load(object sender, EventArgs e)
+        {
+            LoadCategories();
+            LoadProducts();
+            Logger.Log("Открыта главная форма");
+        }
+
+        private void LoadCategories()
+        {
+            try
+            {
+                using (var conn = new NpgsqlConnection(connString))
+                {
+                    conn.Open();
+                    string sql = "SELECT id, name FROM categories ORDER BY name";
+                    using (var cmd = new NpgsqlCommand(sql, conn))
+                    using (var reader = cmd.ExecuteReader())
+                    {
+                        DataTable dt = new DataTable();
+                        dt.Load(reader);
+                        
+                        DataRow row = dt.NewRow();
+                        row["id"] = 0;
+                        row["name"] = "Все категории";
+                        dt.Rows.InsertAt(row, 0);
+
+                        cmbCategories.DataSource = dt;
+                        cmbCategories.DisplayMember = "name";
+                        cmbCategories.ValueMember = "id";
+                    }
+                }
+            }
+            catch (Exception ex) { MessageBox.Show("Ошибка категорий: " + ex.Message); }
+        }
+
+        private void LoadProducts()
+        {
+            if (cmbCategories.SelectedValue == null) return;
+
+            string searchText = txtSearch.Text.Trim();
+            int categoryId = 0;
+            if (cmbCategories.SelectedValue is int id) categoryId = id;
+            else if (cmbCategories.SelectedValue is DataRowView rowView) categoryId = Convert.ToInt32(rowView["id"]);
+
+            string sql = @"
+                SELECT p.id, p.name AS ""Наименование"", c.name AS ""Категория"", 
+                       m.name AS ""Производитель"", 
+                       CASE WHEN NOT EXISTS (
+                           SELECT 1 FROM order_items oi JOIN orders o ON oi.order_id = o.id
+                           WHERE oi.product_id = p.id AND o.order_date >= date_trunc('month', CURRENT_DATE - INTERVAL '1 month')
+                             AND o.order_date < date_trunc('month', CURRENT_DATE)
+                       ) THEN p.price * 0.75 ELSE p.price END AS ""Цена"",
+                       p.stock AS ""Остаток""
+                FROM products p
+                JOIN categories c ON p.category_id = c.id
+                JOIN manufacturers m ON p.manufacturer_id = m.id
+                WHERE (@search = '' OR p.name ILIKE '%' || @search || '%')
+                  AND (@catId = 0 OR p.category_id = @catId)
+                ORDER BY p.name";
+
+            try
+            {
+                using (var conn = new NpgsqlConnection(connString))
+                {
+                    conn.Open();
+                    using (var cmd = new NpgsqlCommand(sql, conn))
+                    {
+                        cmd.Parameters.AddWithValue("search", searchText);
+                        cmd.Parameters.AddWithValue("catId", categoryId);
+
+                        using (var adapter = new NpgsqlDataAdapter(cmd))
+                        {
+                            DataTable dt = new DataTable();
+                            adapter.Fill(dt);
+                            dataGridViewProducts.DataSource = dt;
+
+                            if (dataGridViewProducts.Columns.Contains("id")) dataGridViewProducts.Columns["id"].Visible = false;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) { MessageBox.Show("Ошибка товаров: " + ex.Message); }
+        }
+
+        private void DataGridViewProducts_CellFormatting(object sender, DataGridViewCellFormattingEventArgs e)
+        {
+            if (dataGridViewProducts.Columns[e.ColumnIndex].Name == "Остаток" && e.Value != null)
+            {
+                if (int.TryParse(e.Value.ToString(), out int stock) && stock <= 3)
+                {
+                    e.CellStyle.BackColor = Color.LightCoral; 
+                    e.CellStyle.ForeColor = Color.White; 
+                    e.CellStyle.Font = new Font("Segoe UI", 10f, FontStyle.Bold);
+                }
+            }
+        }
+
+        private void DataGridViewProducts_CellDoubleClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex >= 0)
+            {
+                int productId = Convert.ToInt32(dataGridViewProducts.Rows[e.RowIndex].Cells["id"].Value);
+                new ProductForm(productId).ShowDialog();
+            }
+        }
+    }
+}
